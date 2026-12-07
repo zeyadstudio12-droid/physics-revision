@@ -8,7 +8,11 @@ const CORS = {
 };
 
 const BASE = 'https://generativelanguage.googleapis.com/v1beta';
-const MODELS = ['gemini-3.8-flash', 'gemini-flash-latest'];
+// primary first, then lighter models that are less likely to be congested
+const MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
+const WAITS = [0, 400, 1000]; // ms before each round of attempts
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function json(obj, status) {
   return new Response(JSON.stringify(obj, null, 2), {
@@ -21,12 +25,40 @@ export async function onRequestOptions() {
   return new Response(null, { status: 204, headers: CORS });
 }
 
+async function hit(key, model, parts, auth) {
+  const headers = auth === 'bearer'
+    ? { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key }
+    : { 'Content-Type': 'application/json', 'x-goog-api-key': key };
+  try {
+    const res = await fetch(BASE + '/models/' + model + ':generateContent', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts }],
+        generationConfig: { temperature: 0.2, maxOutputTokens: 2048 }
+      })
+    });
+    return { status: res.status, ok: res.ok, raw: await res.text(), model };
+  } catch (e) {
+    return { status: 0, ok: false, raw: String(e), model };
+  }
+}
+
+function extract(raw) {
+  try {
+    const d = JSON.parse(raw);
+    const c = d.candidates && d.candidates[0];
+    if (!c || !c.content || !c.content.parts) return '';
+    return c.content.parts.map((p) => p.text || '').join('').trim();
+  } catch (e) { return ''; }
+}
+
 /* ---------- GET /api : self-check, open it in the browser ---------- */
 export async function onRequestGet(context) {
   const key = context.env.GEMINI_API_KEY;
   const out = { ok: false, key_found: !!key };
   if (!key) {
-    out.message = 'GEMINI_API_KEY مش موجود على المشروع. راجع Variables and secrets.';
+    out.message = 'GEMINI_API_KEY مش موجود على المشروع.';
     return json(out);
   }
   out.key_start = key.slice(0, 3);
@@ -34,22 +66,16 @@ export async function onRequestGet(context) {
 
   try {
     const r1 = await fetch(BASE + '/models?pageSize=1', { headers: { 'x-goog-api-key': key } });
-    out.list_status = r1.status;
-    out.list_body = (await r1.text()).slice(0, 300);
+    out.auth_status = r1.status;           // 200 = المفتاح مقبول
+    await r1.text();
 
-    const r2 = await fetch(BASE + '/models/' + MODELS[0] + ':generateContent', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: 'قول تمام بس' }] }],
-        generationConfig: { maxOutputTokens: 64 }
-      })
-    });
-    out.gen_status = r2.status;
-    out.gen_body = (await r2.text()).slice(0, 400);
-
-    out.ok = r1.status === 200 && r2.status === 200;
-    if (out.ok) out.message = 'المفتاح شغال 👌';
+    out.models = {};
+    for (const m of MODELS) {
+      const r = await hit(key, m, [{ text: 'قول تمام بس' }], 'key');
+      out.models[m] = r.ok ? 'OK' : (r.status + ' ' + r.raw.slice(0, 120).replace(/\s+/g, ' '));
+      if (r.ok) out.ok = true;
+    }
+    if (out.ok) out.message = 'شغال 👌';
   } catch (e) {
     out.error = String(e);
   }
@@ -69,22 +95,6 @@ const SYSTEM = `أنت مساعد مراجعة لمادة Physics I (Dimensions,
 الإجابة: (الحرف + القيمة)
 الخطوات: (سطرين أو تلاتة بالحساب)
 ملاحظة: (اختياري)`;
-
-async function callGemini(key, model, parts, extraHeaders) {
-  const headers = Object.assign(
-    { 'Content-Type': 'application/json', ...(extraHeaders || { 'x-goog-api-key': key }) }
-  );
-  const res = await fetch(BASE + '/models/' + model + ':generateContent', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts }],
-      generationConfig: { temperature: 0.2, maxOutputTokens: 2048 }
-    })
-  });
-  const raw = await res.text();
-  return { status: res.status, ok: res.ok, raw };
-}
 
 export async function onRequestPost(context) {
   const { request, env } = context;
@@ -110,38 +120,46 @@ export async function onRequestPost(context) {
   if (imageB64) parts.push({ inline_data: { mime_type: mime, data: imageB64 } });
 
   let last = null;
-  for (const model of MODELS) {
-    for (const hdr of [{ 'x-goog-api-key': key }, { Authorization: 'Bearer ' + key }]) {
-      let r;
-      try { r = await callGemini(key, model, parts, hdr); }
-      catch (e) { last = { status: 0, raw: String(e) }; continue; }
-      last = r;
-      if (!r.ok) {
-        if (r.status === 400 || r.status === 401 || r.status === 403 || r.status === 404) continue;
-        break;
+  for (let round = 0; round < WAITS.length; round++) {
+    if (WAITS[round]) await sleep(WAITS[round]);
+    for (const model of MODELS) {
+      let r = await hit(key, model, parts, 'key');
+
+      // key rejected? try bearer auth once before giving up
+      if (r.status === 401 || r.status === 403) {
+        r = await hit(key, model, parts, 'bearer');
+        if (r.status === 401 || r.status === 403) {
+          return json({
+            error: 'auth', status: r.status,
+            message: 'جوجل رافضة المفتاح.',
+            detail: r.raw.slice(0, 300)
+          }, 502);
+        }
       }
-      const data = JSON.parse(r.raw);
-      const cand = data.candidates && data.candidates[0];
-      const out = cand && cand.content && cand.content.parts
-        ? cand.content.parts.map(function (p) { return p.text || ''; }).join('').trim()
-        : '';
-      if (out) return json({ text: out, model: model });
-      last = { status: 200, raw: 'empty candidate: ' + r.raw.slice(0, 300) };
-      break;
+
+      last = r;
+      if (r.ok) {
+        const out = extract(r.raw);
+        if (out) return json({ text: out, model });
+        continue; // empty answer, try next model
+      }
+      // 400 = bad request shape: retrying won't help
+      if (r.status === 400) {
+        return json({
+          error: 'upstream', status: 400,
+          message: 'الطلب فيه مشكلة.',
+          detail: r.raw.slice(0, 400)
+        }, 502);
+      }
     }
-    if (last && last.ok) break;
   }
 
   const st = last ? last.status : 0;
-  let friendly = 'حصل خطأ في الـ AI.';
+  let friendly = 'جوجل مش راضية ترد دلوقتي. جرّب تاني بعد لحظات.';
   if (st === 429) friendly = 'الحصة اليومية للـ AI خلصت. بتتجدد 10 الصبح بتوقيت القاهرة.';
-  if (st === 400) friendly = 'الطلب نفسه فيه مشكلة.';
-  if (st === 401 || st === 403) friendly = 'المفتاح مرفوض من جوجل.';
   if (st === 404) friendly = 'اسم الموديل مش موجود.';
   return json({
-    error: 'upstream',
-    status: st,
-    message: friendly,
-    detail: (last ? last.raw : '').slice(0, 600)
+    error: 'upstream', status: st, message: friendly,
+    detail: (last ? last.raw : '').slice(0, 400)
   }, 502);
 }
