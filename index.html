@@ -254,6 +254,22 @@ const chips = document.getElementById('chips');
 const mainEl = document.getElementById('main');
 
 function esc(s){ return String(s).replace(/[&<>"]/g, function(c){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]; }); }
+function cleanLatex(s){
+  s = String(s).replace(/\$\$?/g,'');
+  s = s.replace(/\\\[|\\\]|\\\(|\\\)/g,'');
+  s = s.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g,'$1/$2');
+  s = s.replace(/\\sqrt\{([^{}]+)\}/g,'\u221a($1)');
+  s = s.replace(/\\text\{([^{}]*)\}/g,'$1').replace(/\\mathrm\{([^{}]*)\}/g,'$1');
+  var g = {'\\lambda':'\u03bb','\\pi':'\u03c0','\\mu':'\u03bc','\\omega':'\u03c9','\\theta':'\u03b8',
+           '\\rho':'\u03c1','\\Delta':'\u0394','\\alpha':'\u03b1','\\beta':'\u03b2','\\gamma':'\u03b3',
+           '\\phi':'\u03c6','\\times':'\u00d7','\\cdot':'\u00b7','\\div':'\u00f7','\\pm':'\u00b1',
+           '\\approx':'\u2248','\\neq':'\u2260','\\leq':'\u2264','\\geq':'\u2265','\\to':'\u2192'};
+  for(var k in g) s = s.split(k).join(g[k]);
+  s = s.replace(/\\left|\\right/g,'');
+  s = s.replace(/\\[a-zA-Z]+/g,'').replace(/[{}]/g,'');
+  s = s.replace(/[ \t]{2,}/g,' ');
+  return s;
+}
 function scroll(){ mainEl.scrollTop = mainEl.scrollHeight; }
 
 function addUser(text){
@@ -298,7 +314,7 @@ function dirOf(s){
 }
 var LABEL_RE = /^(الإجابة|الخطوات|ملاحظة|السؤال|Answer|Steps|Note|Question)\s*:\s*/;
 function formatAI(t){
-  var lines = esc(t).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').split('\n');
+  var lines = esc(cleanLatex(t)).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').split('\n');
   var out = '';
   for(var i=0;i<lines.length;i++){
     var L = lines[i].trim();
@@ -377,15 +393,14 @@ function ask(text){
   addUser(text); inp.value='';
   const r = search(text);
   const hits = r.hits.filter(function(h){ return h.s >= 2.0; });
+  if(!hits.length){ askAI(text, '', '', ''); return; }
   const holder = document.createElement('div');
   holder.className='msg bot';
   holder.innerHTML = '<div class="bubble"><div class="typing"><i></i><i></i><i></i></div></div>';
   chat.appendChild(holder); scroll();
   setTimeout(function(){
     let html;
-    if(!hits.length){
-      html = 'مفيش سؤال فيه الكلمة دي. جرّب: الضغط، الطول الموجي، دوبلر، شدة الصوت، الأبعاد، الرنين.';
-    } else if(hits[0].s === 99 || hits.length === 1){
+    if(hits[0].s === 99 || hits.length === 1){
       html = answerHTML(hits[0].it);
     } else {
       html = listHTML(hits);
