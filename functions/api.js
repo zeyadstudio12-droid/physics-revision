@@ -1,5 +1,5 @@
 // Cloudflare Pages Function -> /api
-// Keeps the Gemini key server-side. GET /api runs a self-check; POST /api answers questions.
+// Keeps the Gemini key server-side. GET /api = quick self-check. POST /api = answer a question.
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -8,11 +8,13 @@ const CORS = {
 };
 
 const BASE = 'https://generativelanguage.googleapis.com/v1beta';
-// primary first, then lighter models that are less likely to be congested
-const MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
-const WAITS = [0, 400, 1000]; // ms before each round of attempts
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// tried in order; first model that answers wins. each has its own time cap (ms)
+const PLAN = [
+  { model: 'gemini-3.8-flash',      cap: 12000 },
+  { model: 'gemini-3.5-flash-lite', cap: 15000 },
+  { model: 'gemini-3.6-flash',      cap: 15000 }
+];
 
 function json(obj, status) {
   return new Response(JSON.stringify(obj, null, 2), {
@@ -25,22 +27,24 @@ export async function onRequestOptions() {
   return new Response(null, { status: 204, headers: CORS });
 }
 
-async function hit(key, model, parts, auth) {
-  const headers = auth === 'bearer'
-    ? { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key }
-    : { 'Content-Type': 'application/json', 'x-goog-api-key': key };
+async function hit(key, model, parts, capMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), capMs);
   try {
     const res = await fetch(BASE + '/models/' + model + ':generateContent', {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
       body: JSON.stringify({
         contents: [{ role: 'user', parts }],
         generationConfig: { temperature: 0.2, maxOutputTokens: 2048 }
-      })
+      }),
+      signal: ctrl.signal
     });
     return { status: res.status, ok: res.ok, raw: await res.text(), model };
   } catch (e) {
-    return { status: 0, ok: false, raw: String(e), model };
+    return { status: 0, ok: false, raw: 'timeout or network: ' + String(e), model };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -53,32 +57,22 @@ function extract(raw) {
   } catch (e) { return ''; }
 }
 
-/* ---------- GET /api : self-check, open it in the browser ---------- */
+/* ---------- GET /api : quick self-check ---------- */
 export async function onRequestGet(context) {
   const key = context.env.GEMINI_API_KEY;
   const out = { ok: false, key_found: !!key };
-  if (!key) {
-    out.message = 'GEMINI_API_KEY مش موجود على المشروع.';
-    return json(out);
-  }
+  if (!key) { out.message = 'GEMINI_API_KEY مش موجود.'; return json(out); }
   out.key_start = key.slice(0, 3);
   out.key_length = key.length;
-
   try {
     const r1 = await fetch(BASE + '/models?pageSize=1', { headers: { 'x-goog-api-key': key } });
-    out.auth_status = r1.status;           // 200 = المفتاح مقبول
+    out.auth_status = r1.status;
     await r1.text();
-
-    out.models = {};
-    for (const m of MODELS) {
-      const r = await hit(key, m, [{ text: 'قول تمام بس' }], 'key');
-      out.models[m] = r.ok ? 'OK' : (r.status + ' ' + r.raw.slice(0, 120).replace(/\s+/g, ' '));
-      if (r.ok) out.ok = true;
-    }
-    if (out.ok) out.message = 'شغال 👌';
-  } catch (e) {
-    out.error = String(e);
-  }
+    const r = await hit(key, PLAN[0].model, [{ text: 'قول تمام بس' }], 8000);
+    out.first_model = PLAN[0].model;
+    out.first_status = r.ok ? 'OK' : (r.status + ' ' + r.raw.slice(0, 160).replace(/\s+/g, ' '));
+    out.ok = r.ok;
+  } catch (e) { out.error = String(e); }
   return json(out);
 }
 
@@ -119,47 +113,35 @@ export async function onRequestPost(context) {
   const parts = [{ text: prompt }];
   if (imageB64) parts.push({ inline_data: { mime_type: mime, data: imageB64 } });
 
-  let last = null;
-  for (let round = 0; round < WAITS.length; round++) {
-    if (WAITS[round]) await sleep(WAITS[round]);
-    for (const model of MODELS) {
-      let r = await hit(key, model, parts, 'key');
+  const tried = [];
+  for (const step of PLAN) {
+    const r = await hit(key, step.model, parts, step.cap);
+    tried.push(step.model + ': ' + (r.ok ? 'ok' : r.status));
 
-      // key rejected? try bearer auth once before giving up
-      if (r.status === 401 || r.status === 403) {
-        r = await hit(key, model, parts, 'bearer');
-        if (r.status === 401 || r.status === 403) {
-          return json({
-            error: 'auth', status: r.status,
-            message: 'جوجل رافضة المفتاح.',
-            detail: r.raw.slice(0, 300)
-          }, 502);
-        }
-      }
-
-      last = r;
-      if (r.ok) {
-        const out = extract(r.raw);
-        if (out) return json({ text: out, model });
-        continue; // empty answer, try next model
-      }
-      // 400 = bad request shape: retrying won't help
-      if (r.status === 400) {
-        return json({
-          error: 'upstream', status: 400,
-          message: 'الطلب فيه مشكلة.',
-          detail: r.raw.slice(0, 400)
-        }, 502);
-      }
+    if (r.ok) {
+      const out = extract(r.raw);
+      if (out) return json({ text: out, model: step.model });
+      tried[tried.length - 1] = step.model + ': empty answer';
+      continue;
+    }
+    if (r.status === 400) {
+      return json({
+        error: 'upstream', status: 400, message: 'الطلب فيه مشكلة.',
+        detail: r.raw.slice(0, 400), tried
+      }, 502);
+    }
+    if (r.status === 401 || r.status === 403) {
+      return json({
+        error: 'auth', status: r.status, message: 'جوجل رافضة المفتاح.',
+        detail: r.raw.slice(0, 300), tried
+      }, 502);
     }
   }
 
-  const st = last ? last.status : 0;
-  let friendly = 'جوجل مش راضية ترد دلوقتي. جرّب تاني بعد لحظات.';
-  if (st === 429) friendly = 'الحصة اليومية للـ AI خلصت. بتتجدد 10 الصبح بتوقيت القاهرة.';
-  if (st === 404) friendly = 'اسم الموديل مش موجود.';
   return json({
-    error: 'upstream', status: st, message: friendly,
-    detail: (last ? last.raw : '').slice(0, 400)
+    error: 'upstream',
+    status: 0,
+    message: 'جوجل مش بترد دلوقتي (السيرفرات مزنوقة). جرّب تاني بعد شوية.',
+    detail: tried.join(' · ')
   }, 502);
 }
