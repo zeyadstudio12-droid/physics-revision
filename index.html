@@ -93,6 +93,7 @@ footer{position:relative;z-index:3;padding:8px 16px 14px;background:#08070a}
 .bubble b{color:#e8c877}
 .bubble .ln{unicode-bidi:plaintext}
 .bubble .ln[dir=ltr]{text-align:left}
+.bubble .dbg{font-size:10px;color:#7a6f57;margin-top:9px;direction:ltr;text-align:left;word-break:break-all;line-height:1.5}
 .bubble .ai-tag{display:inline-block;font-size:10.5px;color:#8d7a52;border:1px solid rgba(224,181,95,.3);
   border-radius:6px;padding:1px 6px;margin-bottom:7px}
 </style>
@@ -326,7 +327,8 @@ function askAI(text, b64, mime, refs){
   }).then(function(res){
     return res.json().catch(function(){ return {}; }).then(function(d){
       if(!res.ok || d.error){
-        bub.innerHTML = '⚠️ '+esc(d.message || 'الـ AI مش متاح دلوقتي. جرّب تاني.');
+        bub.innerHTML = '⚠️ '+esc(d.message || 'الـ AI مش متاح دلوقتي. جرّب تاني.') +
+          (d.detail ? '<div class="dbg">'+esc(String(d.detail).slice(0,240))+'</div>' : '');
         return;
       }
       bub.innerHTML = formatAI(d.text||'');
